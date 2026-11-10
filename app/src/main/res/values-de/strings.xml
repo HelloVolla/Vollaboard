@@ -69,6 +69,8 @@
     <string name="models_update_required">Aktualisierung erforderlich</string>
     <string name="models_update_required_explanation">Dieses Modell ist zu alt für diese Version der App.</string>
     <string name="models_update_button">Aktualisieren</string>
+    <string name="models_update_available">Aktualisierung verfügbar</string>
+    <string name="models_update_available_explanation">Eine neuere Version dieses Modells ist verfügbar.</string>
 
     <string name="models_download_dialog_title">Download Modell</string>
 

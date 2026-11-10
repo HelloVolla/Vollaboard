@@ -126,6 +126,7 @@ class IME : InputMethodService(), ModelManager.Listener {
         textManager.onResume()
         setKeepScreenOn(prefs.logicKeepScreenAwake.get() == KeepScreenAwakeMode.WHEN_OPEN)
         actionManager.onStartInputView()
+        modelManager.checkForModelUpdates { viewManager.modelUpdateAvailableLD.postValue(it) }
     }
 
     private fun findEnterAction(): Int {

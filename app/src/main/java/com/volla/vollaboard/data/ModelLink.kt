@@ -1,12 +1,18 @@
 package com.volla.vollaboard.data
 
+import java.io.File
 import java.util.*
 
-// Locale list available at: https://stackoverflow.com/questions/7973023/what-is-the-list-of-supported-languages-locales-on-android
 enum class ModelLink(
     val link: String,
     val locale: Locale,
-    val modelType: ModelType = ModelType.VoskLocal
+    val modelType: ModelType = ModelType.VoskLocal,
+    /**
+     * When the model behind [link] was last published: the server's
+     * Last-Modified, in ms. An installed copy older than this has an update
+     * available. Null for models we don't publish ourselves.
+     */
+    val publishedAt: Long? = null
 ) {
     ENGLISH_US(
         "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip",
@@ -31,7 +37,10 @@ enum class ModelLink(
     GERMAN(
         "https://volla.tech/filedump/small-germany.zip",
         Locale.GERMAN,
-        ModelType.WHISPER
+        ModelType.WHISPER,
+        // Sun, 27 Sep 2026 19:08:17 GMT. Update after every upload to the new
+        // Last-Modified (curl -sI <link>), converted: date -d "<value>" +%s000
+        publishedAt = 1790536097000L
     ),
     SPANISH(
         "https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip",
@@ -96,4 +105,14 @@ enum class ModelLink(
 
     val filename: String
         get() = link.substring(link.lastIndexOf('/') + 1, link.lastIndexOf('.'))
+
+    companion object {
+        /** The download an installed model came from, matched on type and language. */
+        fun forInstalledModel(model: InstalledModelReference): ModelLink? {
+            val locale = Locale.forLanguageTag(File(model.path).name)
+            return values().find {
+                it.modelType == model.type && it.locale.language == locale.language
+            }
+        }
+    }
 }

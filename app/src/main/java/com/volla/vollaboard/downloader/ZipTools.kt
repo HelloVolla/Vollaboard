@@ -6,6 +6,11 @@ import androidx.lifecycle.Observer
 import com.volla.vollaboard.BuildConfig
 import com.volla.vollaboard.Constants
 import com.volla.vollaboard.Tools.deleteRecursive
+import com.volla.vollaboard.data.InstalledModelReference
+import com.volla.vollaboard.data.ModelLink
+import com.volla.vollaboard.data.ModelType
+import org.json.JSONException
+import org.json.JSONObject
 import java.io.*
 import java.util.Locale
 import java.util.regex.Pattern
@@ -18,7 +23,8 @@ object ZipTools {
     /**
      * Written into every model folder at install time. Its absence marks a model
      * installed by an older build, which for Whisper means it predates the
-     * KV-cache decoder and has to be replaced. Safe to put here: the providers
+     * KV-cache decoder and has to be replaced. It also records which published
+     * version is installed (see [isUpdateAvailable]). Safe to put here: the providers
      * only ever look at directories, so this file is never mistaken for a model.
      */
     const val MODEL_META_FILE = ".model-meta.json"
@@ -36,6 +42,8 @@ object ZipTools {
         definedLocale: Locale = Constants.UndefinedLocale,
         context: Context,
         errorObserver: Observer<String>? = null,
+        // The server's Last-Modified for the archive; 0 for an imported file.
+        serverModifiedAt: Long = 0L,
         progressObserver: Observer<Double>
     ) {
         var locale = definedLocale
@@ -128,20 +136,59 @@ object ZipTools {
             deleteRecursive(replacedLocation)
         }
 
-        writeModelMeta(unzipFinalDestination)
+        writeModelMeta(unzipFinalDestination, serverModifiedAt)
     }
 
-    private fun writeModelMeta(modelDir: File) {
+    private fun writeModelMeta(modelDir: File, serverModifiedAt: Long) {
         try {
             File(modelDir, MODEL_META_FILE).writeText(
                 """{"schema":$MODEL_META_SCHEMA,""" +
                         """"installedAt":${System.currentTimeMillis()},""" +
+                        (if (serverModifiedAt > 0) """"serverModifiedAt":$serverModifiedAt,""" else "") +
                         """"appVersionCode":${BuildConfig.VERSION_CODE}}"""
             )
         } catch (e: IOException) {
             // Not fatal: the model itself installed fine. The worst case is that
             // the model is reported as needing an update when it does not.
             Log.w(TAG, "Could not write $MODEL_META_FILE to ${modelDir.absolutePath}", e)
+        }
+    }
+
+    /**
+     * A Whisper model with no meta file was installed by a build that predates the
+     * KV-cache decoder, so this app cannot run it. Vosk models are untouched by
+     * that change and are never flagged.
+     */
+    fun isOutdated(model: InstalledModelReference): Boolean =
+        model.type == ModelType.WHISPER && !File(model.path, MODEL_META_FILE).exists()
+
+    /**
+     * A newer version of [model] has been published than the one installed.
+     * Decided from local files only, never the network: the publish date is
+     * compiled into [ModelLink].
+     */
+    fun isUpdateAvailable(model: InstalledModelReference): Boolean {
+        val publishedAt = ModelLink.forInstalledModel(model)?.publishedAt ?: return false
+        val installedVersion = installedVersion(File(model.path)) ?: return false
+        return installedVersion < publishedAt
+    }
+
+    /**
+     * The published version of the model in [modelDir]: the server's Last-Modified
+     * captured at download. Meta files written before that was recorded only have
+     * the install time, which is never earlier than the publish date it stands in
+     * for unless the device clock was wrong, and re-downloading records the real
+     * date. Null when there is no readable meta file.
+     */
+    private fun installedVersion(modelDir: File): Long? {
+        return try {
+            val meta = JSONObject(File(modelDir, MODEL_META_FILE).readText())
+            meta.optLong("serverModifiedAt").takeIf { it > 0 }
+                ?: meta.optLong("installedAt").takeIf { it > 0 }
+        } catch (e: IOException) {
+            null
+        } catch (e: JSONException) {
+            null
         }
     }
 

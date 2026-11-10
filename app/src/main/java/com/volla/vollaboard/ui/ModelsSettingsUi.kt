@@ -61,9 +61,7 @@ import androidx.lifecycle.MutableLiveData
 import com.volla.vollaboard.R
 import com.volla.vollaboard.SettingsActivity
 import com.volla.vollaboard.Tools
-import com.volla.vollaboard.data.InstalledModelReference
 import com.volla.vollaboard.data.ModelLink
-import com.volla.vollaboard.data.ModelType
 import com.volla.vollaboard.downloader.FileDownloader
 import com.volla.vollaboard.downloader.ZipTools
 import com.volla.vollaboard.downloader.messages.CancelCurrent
@@ -88,8 +86,6 @@ import org.burnoutcrew.reorderable.reorderable
 import org.greenrobot.eventbus.EventBus
 import org.greenrobot.eventbus.Subscribe
 import org.greenrobot.eventbus.ThreadMode
-import java.io.File
-import java.util.Locale
 
 data class DownloadModelProgress(
     val info: ModelInfo, var state: State, var progress: Float
@@ -114,6 +110,9 @@ class ModelsSettingsUi(private val activity: SettingsActivity) {
     /** Paths of installed models that this build cannot use until they are replaced. */
     private val outdatedModelsLD = MutableLiveData<Set<String>>(emptySet())
 
+    /** Paths of installed models with a newer version published. */
+    private val updatableModelsLD = MutableLiveData<Set<String>>(emptySet())
+
     private val recognizerSourceProviders = Providers(activity)
 
     fun onCreate() {
@@ -132,27 +131,11 @@ class ModelsSettingsUi(private val activity: SettingsActivity) {
         }
         prefs.modelsOrder.set(currentModels)
         outdatedModelsLD.postValue(
-            installedModels.filter { needsUpdate(it) }.map { it.path }.toSet()
+            installedModels.filter { ZipTools.isOutdated(it) }.map { it.path }.toSet()
         )
-    }
-
-    /**
-     * A Whisper model with no meta file was installed by a build that predates the
-     * KV-cache decoder, so this app cannot run it. Vosk models are untouched by
-     * that change and are never flagged.
-     */
-    private fun needsUpdate(model: InstalledModelReference): Boolean =
-        model.type == ModelType.WHISPER && !File(model.path, ZipTools.MODEL_META_FILE).exists()
-
-    /**
-     * The download dialog deliberately hides installed models, so an update has to
-     * start the download itself rather than send the user there.
-     */
-    private fun downloadLinkFor(model: InstalledModelReference): ModelLink? {
-        val locale = Locale.forLanguageTag(File(model.path).name)
-        return ModelLink.values().find {
-            it.modelType == model.type && it.locale.language == locale.language
-        }
+        updatableModelsLD.postValue(
+            installedModels.filter { ZipTools.isUpdateAvailable(it) }.map { it.path }.toSet()
+        )
     }
 
 
@@ -162,6 +145,7 @@ class ModelsSettingsUi(private val activity: SettingsActivity) {
         val currentDownloadingModel by currentDownloadingModel.observeAsState()
         val modelOrder by prefs.modelsOrder.observeAsState()
         val outdatedModels by outdatedModelsLD.observeAsState(emptySet())
+        val updatableModels by updatableModelsLD.observeAsState(emptySet())
 
         var modelOrderData by remember {
             mutableStateOf(modelOrder)
@@ -315,17 +299,28 @@ class ModelsSettingsUi(private val activity: SettingsActivity) {
                                 )
                                 Text(text = item.path, fontSize = 12.sp)
 
-                                if (item.path in outdatedModels) {
+                                val outdated = item.path in outdatedModels
+                                if (outdated || item.path in updatableModels) {
                                     Text(
-                                        text = stringResource(id = R.string.models_update_required),
+                                        text = stringResource(
+                                            id = if (outdated) R.string.models_update_required
+                                            else R.string.models_update_available
+                                        ),
                                         fontSize = 14.sp,
-                                        color = MaterialTheme.colors.error
+                                        color = if (outdated) MaterialTheme.colors.error
+                                        else MaterialTheme.colors.primary
                                     )
                                     Text(
-                                        text = stringResource(id = R.string.models_update_required_explanation),
+                                        text = stringResource(
+                                            id = if (outdated) R.string.models_update_required_explanation
+                                            else R.string.models_update_available_explanation
+                                        ),
                                         fontSize = 12.sp
                                     )
-                                    downloadLinkFor(item)?.let { link ->
+                                    // The download dialog deliberately hides installed
+                                    // models, so an update has to start the download
+                                    // itself rather than send the user there.
+                                    ModelLink.forInstalledModel(item)?.let { link ->
                                         TextButton(onClick = {
                                             FileDownloader.downloadModel(link, activity)
                                         }) {

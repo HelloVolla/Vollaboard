@@ -111,8 +111,9 @@ class FileDownloadService : Service() {
         if (!downloadLocation.parentFile!!.exists()) {
             downloadLocation.parentFile!!.mkdirs()
         }
+        var serverModifiedAt = 0L
         try {
-            downloadFile(downloadLocation)
+            serverModifiedAt = downloadFile(downloadLocation)
         } catch (e: IOException) {
             e.printStackTrace()
             setError(e.message)
@@ -125,7 +126,7 @@ class FileDownloadService : Service() {
         }
         Log.d(TAG, "Finished downloading")
         try {
-            unzipFile(downloadLocation)
+            unzipFile(downloadLocation, serverModifiedAt)
         } catch (e: IOException) {
             e.printStackTrace()
             setError(e.message)
@@ -171,14 +172,17 @@ class FileDownloadService : Service() {
         if (queuedModels.isEmpty()) stopForeground(false)
     }
 
+    /** Returns the server's Last-Modified for the file, or 0 if it sent none. */
     @Throws(IOException::class)
-    private fun downloadFile(downloadLocation: File) {
+    private fun downloadFile(downloadLocation: File): Long {
         setState(State.DOWNLOAD_STARTED)
         val url = URL(currentModel!!.url)
         val urlConnection = url.openConnection()
         urlConnection.connect()
         val lengthOfFile = urlConnection.contentLength
         Log.d("TAG", "Length of file: $lengthOfFile")
+        val serverModifiedAt = urlConnection.lastModified
+        Log.d(TAG, "Server Last-Modified: $serverModifiedAt")
         setDownloadProgress(0f)
         val input: InputStream = BufferedInputStream(url.openStream())
         val output: OutputStream = FileOutputStream(downloadLocation)
@@ -197,10 +201,11 @@ class FileDownloadService : Service() {
             setDownloadProgress(1f)
             setState(State.DOWNLOAD_FINISHED)
         }
+        return serverModifiedAt
     }
 
     @Throws(IOException::class)
-    private fun unzipFile(downloadLocation: File) {
+    private fun unzipFile(downloadLocation: File, serverModifiedAt: Long = 0L) {
         setState(State.UNZIP_STARTED)
 //        val unzipDestination = getDirectoryForModel(
 //            applicationContext, currentModel!!.locale
@@ -214,7 +219,8 @@ class FileDownloadService : Service() {
             downloadLocation, currentModel!!.locale, applicationContext,
             errorObserver = {
                 setError(it)
-            }
+            },
+            serverModifiedAt = serverModifiedAt
         ) { d: Double -> setUnzipProgress(d.toFloat()) }
         setUnzipProgress(1f)
         setState(State.UNZIP_FINISHED)

@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.lifecycle.Observer
 import com.volla.vollaboard.data.InstalledModelReference
+import com.volla.vollaboard.downloader.ZipTools
 import com.volla.vollaboard.recognition.recognizers.RecognizerSource
 import com.volla.vollaboard.recognition.recognizers.providers.Providers
 import com.volla.vollaboard.vollaboardPreferenceModel
@@ -198,6 +199,19 @@ class ModelManager(
         if (recognizerSources.size == 0) {
             listener.onError(ErrorType.NO_RECOGNIZERS_INSTALLED)
             listener.onStateChanged(State.STATE_ERROR)
+        }
+    }
+
+    /**
+     * Reports on [onResult], from a background thread, whether Settings flags any
+     * installed model: one this build can't run, or one with a newer version
+     * published. Local file reads only; the keyboard never touches the network.
+     */
+    fun checkForModelUpdates(onResult: (Boolean) -> Unit) {
+        executor.execute {
+            onResult(recognizerSourceProviders.installedModels().any {
+                ZipTools.isOutdated(it) || ZipTools.isUpdateAvailable(it)
+            })
         }
     }
 
