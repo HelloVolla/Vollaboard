@@ -37,6 +37,13 @@ class ModelManager(
     private var currentRecognizerSource: RecognizerSource? = null
     private val executor: Executor = Executors.newSingleThreadExecutor()
 
+    // Set when stop() closed the current recognizer to free its RAM. When an
+    // app hides the keyboard and shows it again on the same field (e.g.
+    // Sprungbrett's clear button), there is no new input binding, so nothing
+    // else re-initializes it: the mic stayed dead until the user switched
+    // keyboards. See reopenIfClosed().
+    private var closedByStop = false
+
 
     init {
         reloadModels()
@@ -48,6 +55,7 @@ class ModelManager(
         }
         currentRecognizerSource = recognizerSources[currentRecognizerSourceIndex]
         listener.onRecognizerSource(currentRecognizerSource!!)
+        closedByStop = false
 
         val onLoaded = Observer { r: RecognizerSource? ->
             if (autoStart) {
@@ -241,7 +249,18 @@ class ModelManager(
         }
         speechService = null
         isRunning = false
-        stopRecognizerSource(forceFreeRam || !prefs.logicKeepModelInRam.get())
+        val freeRam = forceFreeRam || !prefs.logicKeepModelInRam.get()
+        stopRecognizerSource(freeRam)
+        if (freeRam) closedByStop = true
+    }
+
+    /**
+     * Re-initializes the recognizer that stop() closed, keeping the language
+     * the user had selected. Its close and this initialization run on the same
+     * executor, so they happen in that order.
+     */
+    fun reopenIfClosed(autoStart: Boolean, attributionContext: Context? = null) {
+        if (closedByStop) initializeRecognizer(autoStart, attributionContext)
     }
 
     private fun stopRecognizerSource(freeRam: Boolean) {

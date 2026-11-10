@@ -127,6 +127,9 @@ class IME : InputMethodService(), ModelManager.Listener {
         setKeepScreenOn(prefs.logicKeepScreenAwake.get() == KeepScreenAwakeMode.WHEN_OPEN)
         actionManager.onStartInputView()
         modelManager.checkForModelUpdates { viewManager.modelUpdateAvailableLD.postValue(it) }
+        // Shown again on the same field after being hidden: stop() closed the
+        // model, and only a new input binding would otherwise reopen it.
+        modelManager.reopenIfClosed(prefs.logicListenImmediately.get())
     }
 
     private fun findEnterAction(): Int {
