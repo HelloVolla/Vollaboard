@@ -341,21 +341,22 @@ class IME : InputMethodService(), ModelManager.Listener {
         }
     }
 
+    // Results are logged in debug builds only: the text is what the user said.
     override fun onResult(text: String) {
-        Log.d("VoskIME", "Result: $text")
+        if (BuildConfig.DEBUG) Log.d("VoskIME", "Result: $text")
         if (text.isEmpty()) return
         textManager.onText(text, TextManager.Mode.STANDARD)
     }
 
     override fun onFinalResult(text: String) {
-        Log.d("VoskIME", "Final result: $text")
+        if (BuildConfig.DEBUG) Log.d("VoskIME", "Final result: $text")
         if (text.isEmpty()) return
         textManager.onText(text, TextManager.Mode.FINAL)
     }
 
     override fun onPartialResult(partialText: String) {
-        Log.d("VoskIME", "Partial result: $partialText")
         if (partialText == "") return
+        if (BuildConfig.DEBUG) Log.d("VoskIME", "Partial result: $partialText")
 
         textManager.onText(partialText, TextManager.Mode.PARTIAL)
     }

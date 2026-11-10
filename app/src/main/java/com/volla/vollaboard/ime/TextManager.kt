@@ -28,10 +28,13 @@ class TextManager(private val ime: IME, private val modelManager: ModelManager) 
     fun onText(text: String, mode: Mode) {
         if (text.isEmpty())  // no need to commit empty text
             return
-        Log.d(
-            TAG,
-            "onText. text: $text, mode: $mode, addSpace: $addSpace, firstSinceResume: $firstSinceResume"
-        )
+        // Debug builds only: the text is what the user said.
+        if (BuildConfig.DEBUG) {
+            Log.d(
+                TAG,
+                "onText. text: $text, mode: $mode, addSpace: $addSpace, firstSinceResume: $firstSinceResume"
+            )
+        }
 
         if (text.startsWith(" ")) {
             Log.d(TAG, "Starts with space!")

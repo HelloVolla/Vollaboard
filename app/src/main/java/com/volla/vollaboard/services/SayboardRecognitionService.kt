@@ -10,6 +10,7 @@ import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import com.volla.vollaboard.BuildConfig
 import com.volla.vollaboard.recognition.ModelManager
 import com.volla.vollaboard.recognition.recognizers.RecognizerSource
 import java.util.Locale
@@ -124,7 +125,8 @@ class VollaboardRecognitionService : RecognitionService(), ModelManager.Listener
     }
 
     override fun onPartialResult(hypothesis: String?) {
-        Log.d(TAG, "onPartialResult $hypothesis")
+        // Results are logged in debug builds only: the text is what the user said.
+        if (BuildConfig.DEBUG) Log.d(TAG, "onPartialResult $hypothesis")
         lastPartialResult = hypothesis
         try {
             listener?.partialResults(Bundle().apply {
@@ -136,7 +138,7 @@ class VollaboardRecognitionService : RecognitionService(), ModelManager.Listener
     }
 
     override fun onResult(hypothesis: String?) {
-        Log.d(TAG, "onResult $hypothesis")
+        if (BuildConfig.DEBUG) Log.d(TAG, "onResult $hypothesis")
         // Konele seems to assume that results -> end of speech, so call onFinalResult to clean up too.
         onFinalResult(hypothesis)
 //        lastPartialResult = null
@@ -150,7 +152,7 @@ class VollaboardRecognitionService : RecognitionService(), ModelManager.Listener
     }
 
     override fun onFinalResult(hypothesis: String?) {
-        Log.d(TAG, "onFinalResult $hypothesis")
+        if (BuildConfig.DEBUG) Log.d(TAG, "onFinalResult $hypothesis")
         lastPartialResult = null
         try {
             listener?.results(Bundle().apply {
