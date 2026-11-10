@@ -19,8 +19,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.captionBar
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.Icon
 import androidx.compose.material.IconButton
 import androidx.compose.material.LocalContentAlpha
@@ -80,6 +88,7 @@ class ViewManager(private val ime: Context) : AbstractComposeView(ime),
     private var listener: Listener? = null
     val recognizerNameLD = MutableLiveData("")
     val enterActionLD = MutableLiveData(EditorInfo.IME_ACTION_UNSPECIFIED)
+    val modelUpdateAvailableLD = MutableLiveData(false)
 
     init {
         layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
@@ -91,6 +100,7 @@ class ViewManager(private val ime: Context) : AbstractComposeView(ime),
         val stateS = stateLD.observeAsState()
         val errorMessageS = errorMessageLD.observeAsState(R.string.mic_info_error)
         val recognizerNameS = recognizerNameLD.observeAsState(initial = "")
+        val modelUpdateAvailableS = modelUpdateAvailableLD.observeAsState(false)
         val config = LocalConfiguration.current
         val height =
             (config.screenHeightDp * when (config.orientation) {
@@ -107,10 +117,20 @@ class ViewManager(private val ime: Context) : AbstractComposeView(ime),
                         .height(height)
                         .background(MaterialTheme.colors.background)
                 ) {
-                    // Without this the bottom row sits in the navigation bar strip,
-                    // where the system's hide-keyboard control overlaps the settings
-                    // button and swallows taps meant for it.
-                    Column(modifier = Modifier.navigationBarsPadding()) {
+                    // Without this the bottom row sits under the system's keyboard
+                    // buttons (hide keyboard, switch keyboard), which overlap the
+                    // settings and enter buttons and swallow taps meant for them.
+                    // When the system draws those buttons inside the keyboard window,
+                    // it reports their strip as captionBar insets. Android 15 also
+                    // reported a navigation bar inset that happened to cover it, but
+                    // Android 16 does not, so the navigation bar alone isn't enough.
+                    Column(
+                        modifier = Modifier.windowInsetsPadding(
+                            WindowInsets.navigationBars.union(
+                                WindowInsets.captionBar.only(WindowInsetsSides.Bottom)
+                            )
+                        )
+                    ) {
                         Row(verticalAlignment = Alignment.Top) {
                             IconButton(onClick = { listener?.backClicked() }) {
                                 Icon(
@@ -220,10 +240,22 @@ class ViewManager(private val ime: Context) : AbstractComposeView(ime),
                             modifier = Modifier.padding(horizontal = 4.dp)
                         ) {
                             IconButton(onClick = { listener?.settingsClicked() }) {
-                                Icon(
-                                    imageVector = Icons.Default.Settings,
-                                    contentDescription = null
-                                )
+                                Box {
+                                    Icon(
+                                        imageVector = Icons.Default.Settings,
+                                        contentDescription = null
+                                    )
+                                    // A model needs updating, which is done in
+                                    // Settings, where this button leads.
+                                    if (modelUpdateAvailableS.value) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .size(8.dp)
+                                                .background(MaterialTheme.colors.error, CircleShape)
+                                        )
+                                    }
+                                }
                             }
                             IconButton(
                                 onClick = { listener?.modelClicked() }
