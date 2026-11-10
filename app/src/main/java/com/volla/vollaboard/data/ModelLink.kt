@@ -38,9 +38,10 @@ enum class ModelLink(
         "https://volla.tech/filedump/small-germany.zip",
         Locale.GERMAN,
         ModelType.WHISPER,
-        // Sun, 27 Sep 2026 19:08:17 GMT. Update after every upload to the new
-        // Last-Modified (curl -sI <link>), converted: date -d "<value>" +%s000
-        publishedAt = 1790536097000L
+        // Tue, 10 Nov 2026 13:07:35 GMT (the 30 s mel extractor). Update after
+        // every upload to the new Last-Modified (curl -sI <link>), converted:
+        // date -d "<value>" +%s000
+        publishedAt = 1794316055000L
     ),
     SPANISH(
         "https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip",
