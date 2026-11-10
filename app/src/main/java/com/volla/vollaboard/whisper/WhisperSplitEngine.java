@@ -2,17 +2,25 @@ package com.volla.vollaboard.whisper;
 
 import android.util.Log;
 
+import com.volla.vollaboard.BuildConfig;
+
 import org.tensorflow.lite.Interpreter;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -60,14 +68,26 @@ public class WhisperSplitEngine {
     private static final int NUM_THREADS = 2;
 
     // Audio level handling. Whisper hallucinates non-speech tags ("[Musik]")
-    // when fed quiet/noisy audio, so we gate out low-energy chunks and normalise
-    // gain so real speech reaches the model at a usable level. Measured on
-    // device: background noise sits around rms 0.011, real speech around
-    // rms 0.025–0.04, so the gate cleanly separates the two. Gain is capped low
-    // enough that marginal chunks aren't blown up into hallucinations.
-    private static final float SILENCE_RMS  = 0.015f;  // below this → treat as silence
-    private static final float TARGET_PEAK  = 0.40f;   // normalise loudest sample to this
-    private static final float MAX_GAIN     = 6.0f;    // cap amplification of quiet input
+    // when fed quiet/noisy audio, so we gate out low-energy chunks. The gate is
+    // only a backstop: the recognizer's VAD adapts to the room and sends nothing
+    // that isn't well above its background. It sits at the VAD's own minimum
+    // rather than the 0.015 it had when rooms were assumed at ~0.011, because a
+    // quiet speaker in a quiet room measured 0.012-0.018.
+    //
+    // Audio reaches the model at the level it was recorded. It used to be
+    // normalised (loudest sample to 0.40, up to 6x), but Whisper's log-mel
+    // input depends on absolute level: replaying recorded chunks through the
+    // same models (whisper_replay.py), the boost never helped and twice made
+    // things worse ("Dort obst" became "Dort umst", and "Markst du blauere,
+    // grüne oder gelbe Bananen" became "Max-Toblaue, Grüne oder Gelbebananen").
+    private static final float SILENCE_RMS  = 0.008f;  // below this → treat as silence
+
+    // The silence gate measures the loudest stretch of this length rather than
+    // the whole chunk: the recognizer sends quiet audio around the speech on
+    // purpose (the lead-in before speech is detected, soft syllables, a short
+    // tail), and averaging that in would push quiet but real sentences under
+    // SILENCE_RMS.
+    private static final int GATE_WINDOW_SAMPLES = SAMPLE_RATE / 2;
 
     private Interpreter melExtractor;
     private Interpreter encoder;
@@ -89,8 +109,17 @@ public class WhisperSplitEngine {
     // the pre-KV-cache decoder's input_ids window was baked at that size. The
     // 'step' signature takes a dynamic length, so the ceiling is now ours to
     // choose, and at ~28ms per generated token the headroom is nearly free.
-    // Whisper's decoder supports up to 448 positions, so 128 is well inside.
-    private static final int MAX_TOKENS = 128;
+    // 224 is half the decoder's 448 positions, the same per-segment cap
+    // OpenAI's Whisper uses, and sized for the 30s mel window: 128 was enough
+    // for 5s chunks but would cut off a long utterance in a 30s one.
+    private static final int MAX_TOKENS = 224;
+
+    // Generated-token cap per chunk, scaled to its audio. German speech has
+    // measured 3-5 tokens per second, so 10/s plus a margin never cuts real
+    // speech short, but it stops a hallucination loop early: one 3.4s chunk
+    // that looped ran to MAX_TOKENS and spent 10.8s decoding repeated text.
+    private static final int TOKENS_PER_SECOND = 10;
+    private static final int TOKEN_MARGIN      = 10;
 
     // Decoder dimensions, read from the prefill signature at init.
     private int kvLayers  = 0;
@@ -103,6 +132,14 @@ public class WhisperSplitEngine {
     private ByteBuffer crossV;
 
     private boolean initialized = false;
+
+    // Debug builds only: where each transcribed chunk is saved as a WAV, so a
+    // misrecognition can be replayed through whisper_replay.py. Null = not
+    // saved. Only the newest MAX_DEBUG_WAVS are kept (each is 0.1-1 MB).
+    private File debugAudioDir;
+    private static final int MAX_DEBUG_WAVS = 50;
+
+    public void setDebugAudioDir(File dir) { debugAudioDir = dir; }
 
     public int  getMelInputSamples() { return melInputSamples; }
     public boolean isInitialized()   { return initialized; }
@@ -154,23 +191,17 @@ public class WhisperSplitEngine {
         int validLen = Math.min(samples.length, melInputSamples);
 
         // Measure level on the valid (non-padding) portion.
-        float peak = 0f;
-        double sumSq = 0;
-        for (int i = 0; i < validLen; i++) {
-            float v = samples[i];
-            float a = Math.abs(v);
-            if (a > peak) peak = a;
-            sumSq += (double) v * v;
-        }
-        float rms = (float) Math.sqrt(sumSq / Math.max(1, validLen));
+        float rms = loudestWindowRms(samples, validLen, GATE_WINDOW_SAMPLES);
 
         // Gate out near-silent chunks — feeding them produces "[Musik]" etc.
-        if (rms < SILENCE_RMS) return "";
+        if (rms < SILENCE_RMS) {
+            Log.d(TAG, "transcribeBuffer: dropped as silence (rms=" + rms
+                    + " chunkSeconds=" + ((float) validLen / SAMPLE_RATE) + ")");
+            return "";
+        }
 
-        // Normalise gain so quiet speech reaches the model at a usable level.
-        float gain = (peak > 1e-6f) ? Math.min(TARGET_PEAK / peak, MAX_GAIN) : 1f;
         float[] padded = new float[melInputSamples];
-        for (int i = 0; i < validLen; i++) padded[i] = samples[i] * gain;
+        System.arraycopy(samples, 0, padded, 0, validLen);
 
         // Pairs with the greedyDecode log below: tells us whether a chunk that
         // exhausted the token budget was a full window or a short tail chunk.
@@ -190,7 +221,9 @@ public class WhisperSplitEngine {
         if (encoderOut == null) return "";
         long t2 = System.currentTimeMillis();
 
-        String text = greedyDecode(encoderOut);
+        int maxGenerated = (int) Math.ceil((double) validLen / SAMPLE_RATE * TOKENS_PER_SECOND)
+                + TOKEN_MARGIN;
+        String text = greedyDecode(encoderOut, maxGenerated);
         long t3 = System.currentTimeMillis();
 
         long decodeMs = t3 - t2;
@@ -202,7 +235,67 @@ public class WhisperSplitEngine {
                 + " encoder=" + (t2 - t1) + "ms"
                 + " decode=" + decodeMs + "ms" + perToken
                 + " TOTAL=" + (t3 - tStart) + "ms");
+        // Debug builds only, for on-device testing: the transcript is what the
+        // user said, so a release build never writes it to the log. The audio
+        // goes to a WAV that whisper_replay.py can replay through the same models.
+        if (BuildConfig.DEBUG) {
+            String audio = saveDebugWav(samples, validLen);
+            Log.d(TAG, "transcribeBuffer: text=\"" + text + "\""
+                    + (audio != null ? " audio=" + audio : ""));
+        }
         return text;
+    }
+
+    /** RMS of the loudest [window]-sample stretch of samples[0, len), or of all of it if shorter. */
+    private static float loudestWindowRms(float[] samples, int len, int window) {
+        int w = Math.min(window, len);
+        if (w <= 0) return 0f;
+        double sumSq = 0;
+        for (int i = 0; i < w; i++) sumSq += (double) samples[i] * samples[i];
+        double best = sumSq;
+        for (int i = w; i < len; i++) {
+            sumSq += (double) samples[i] * samples[i] - (double) samples[i - w] * samples[i - w];
+            if (sumSq > best) best = sumSq;
+        }
+        return (float) Math.sqrt(Math.max(0, best) / w);
+    }
+
+    /**
+     * Writes samples[0, len) — the audio exactly as the model gets it — into
+     * debugAudioDir as a 16 kHz 16-bit mono WAV. Returns its file name, or null
+     * when there's nowhere to write.
+     */
+    private String saveDebugWav(float[] samples, int len) {
+        if (debugAudioDir == null || (!debugAudioDir.isDirectory() && !debugAudioDir.mkdirs())) {
+            return null;
+        }
+        String name = new SimpleDateFormat("'chunk-'HHmmss-SSS'.wav'", Locale.ROOT).format(new Date());
+        ByteBuffer wav = ByteBuffer.allocate(44 + len * 2).order(ByteOrder.LITTLE_ENDIAN);
+        wav.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(36 + len * 2)
+                .put("WAVE".getBytes(StandardCharsets.US_ASCII))
+                .put("fmt ".getBytes(StandardCharsets.US_ASCII)).putInt(16)
+                .putShort((short) 1).putShort((short) 1)                // PCM, mono
+                .putInt(SAMPLE_RATE).putInt(SAMPLE_RATE * 2)            // sample rate, byte rate
+                .putShort((short) 2).putShort((short) 16)               // block align, bits
+                .put("data".getBytes(StandardCharsets.US_ASCII)).putInt(len * 2);
+        for (int i = 0; i < len; i++) {
+            wav.putShort((short) Math.round(Math.max(-1f, Math.min(1f, samples[i])) * 32767f));
+        }
+        File file = new File(debugAudioDir, name);
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(wav.array());
+        } catch (IOException e) {
+            Log.w(TAG, "Could not save debug audio to " + file, e);
+            return null;
+        }
+        // Keep only the newest MAX_DEBUG_WAVS, so a test phone doesn't fill up.
+        // By date, not name: the names restart every day.
+        File[] wavs = debugAudioDir.listFiles((dir, n) -> n.startsWith("chunk-") && n.endsWith(".wav"));
+        if (wavs != null && wavs.length > MAX_DEBUG_WAVS) {
+            Arrays.sort(wavs, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            for (int i = MAX_DEBUG_WAVS; i < wavs.length; i++) wavs[i].delete();
+        }
+        return name;
     }
 
     // =========================================================================
@@ -245,8 +338,9 @@ public class WhisperSplitEngine {
     // Greedy decoder (KV-cached: prefill once, then one token per step)
     // =========================================================================
 
-    private String greedyDecode(float[] encoderOut) {
+    private String greedyDecode(float[] encoderOut, int maxGenerated) {
         int[] prompt = buildPrompt();
+        int maxTokens = Math.min(MAX_TOKENS, prompt.length + maxGenerated);
         List<Integer> tokens = new ArrayList<>();
         for (int t : prompt) tokens.add(t);
 
@@ -277,7 +371,7 @@ public class WhisperSplitEngine {
             // step: feed the last token plus the caches; the self K/V come
             // back one position longer.
             while (tokens.get(tokens.size() - 1) != vocab.tokenEOT
-                    && tokens.size() < MAX_TOKENS) {
+                    && tokens.size() < maxTokens) {
                 int cacheLen = selfK[0][0][0].length;
                 float[][][][][] nextK = newSelfKv(cacheLen + 1);
                 float[][][][][] nextV = newSelfKv(cacheLen + 1);
@@ -318,11 +412,12 @@ public class WhisperSplitEngine {
 
         lastGeneratedTokens = tokens.size() - prompt.length;
 
-        // "token budget exhausted" here means the chunk's audio was NOT fully
-        // transcribed — the rest of that audio is silently lost. Counts only,
-        // no text.
+        // "token budget exhausted" here means decoding didn't finish. The
+        // budget scales with the audio, so on a short chunk it almost always
+        // means the model was looping; on a long one, the rest of its audio
+        // is silently lost. Counts only, no text.
         Log.d(TAG, "greedyDecode: generated " + lastGeneratedTokens
-                + "/" + (MAX_TOKENS - prompt.length)
+                + "/" + (maxTokens - prompt.length)
                 + " tokens, stopped because: " + stopReason);
 
         return cleanNonSpeech(decodeBpe(result.toString()).trim());
