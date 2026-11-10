@@ -1,6 +1,7 @@
 package com.volla.vollaboard.ime
 
 import android.util.Log
+import com.volla.vollaboard.BuildConfig
 import com.volla.vollaboard.recognition.ModelManager
 import com.volla.vollaboard.vollaboardPreferenceModel
 
@@ -41,7 +42,11 @@ class TextManager(private val ime: IME, private val modelManager: ModelManager) 
             checkAddSpaceAndCapitalize()
         }
 
-        val ic = ime.currentInputConnection ?: return
+        val ic = ime.currentInputConnection
+        if (ic == null) {
+            Log.w(TAG, "onText: no input connection, $mode text dropped")
+            return
+        }
 
         var spacedText = text
         if (prefs.logicAutoCapitalize.get() && capitalize) {
@@ -63,7 +68,13 @@ class TextManager(private val ime: IME, private val modelManager: ModelManager) 
                     capitalize = it
                 }
                 composing = false
-                ic.commitText(spacedText, 1)
+                val committed = ic.commitText(spacedText, 1)
+                // Debug builds only: whether the app took the text, and what its
+                // field holds right after, for apps where dictation goes missing.
+                if (BuildConfig.DEBUG) {
+                    Log.d(TAG, "commitText returned $committed; field before cursor now: \"" +
+                        ic.getTextBeforeCursor(60, 0) + "\"")
+                }
             }
 
             Mode.PARTIAL -> {
