@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Whisper inference engine for the split-model TFLite format:
@@ -185,6 +186,16 @@ public class WhisperSplitEngine {
     // =========================================================================
 
     public String transcribeBuffer(float[] samples) {
+        return transcribeBuffer(samples, null);
+    }
+
+    /**
+     * As {@link #transcribeBuffer(float[])}, but gives up early once cancel is
+     * set — checked after the encoder and between decoder steps — and returns
+     * "". For a chunk whose text is no longer wanted, so it doesn't hold up
+     * the next one.
+     */
+    public String transcribeBuffer(float[] samples, AtomicBoolean cancel) {
         if (!initialized) return "";
 
         long tStart = System.currentTimeMillis();
@@ -220,11 +231,16 @@ public class WhisperSplitEngine {
         float[] encoderOut = runEncoder(mel);
         if (encoderOut == null) return "";
         long t2 = System.currentTimeMillis();
+        if (isCancelled(cancel)) {
+            Log.d(TAG, "transcribeBuffer: cancelled after encoder=" + (t2 - t1) + "ms");
+            return "";
+        }
 
         int maxGenerated = (int) Math.ceil((double) validLen / SAMPLE_RATE * TOKENS_PER_SECOND)
                 + TOKEN_MARGIN;
-        String text = greedyDecode(encoderOut, maxGenerated);
+        String text = greedyDecode(encoderOut, maxGenerated, cancel);
         long t3 = System.currentTimeMillis();
+        if (isCancelled(cancel)) return "";
 
         long decodeMs = t3 - t2;
         String perToken = lastGeneratedTokens > 0
@@ -244,6 +260,10 @@ public class WhisperSplitEngine {
                     + (audio != null ? " audio=" + audio : ""));
         }
         return text;
+    }
+
+    private static boolean isCancelled(AtomicBoolean cancel) {
+        return cancel != null && cancel.get();
     }
 
     /** RMS of the loudest [window]-sample stretch of samples[0, len), or of all of it if shorter. */
@@ -338,7 +358,7 @@ public class WhisperSplitEngine {
     // Greedy decoder (KV-cached: prefill once, then one token per step)
     // =========================================================================
 
-    private String greedyDecode(float[] encoderOut, int maxGenerated) {
+    private String greedyDecode(float[] encoderOut, int maxGenerated, AtomicBoolean cancel) {
         int[] prompt = buildPrompt();
         int maxTokens = Math.min(MAX_TOKENS, prompt.length + maxGenerated);
         List<Integer> tokens = new ArrayList<>();
@@ -372,6 +392,10 @@ public class WhisperSplitEngine {
             // back one position longer.
             while (tokens.get(tokens.size() - 1) != vocab.tokenEOT
                     && tokens.size() < maxTokens) {
+                if (isCancelled(cancel)) {
+                    stopReason = "cancelled";
+                    break;
+                }
                 int cacheLen = selfK[0][0][0].length;
                 float[][][][][] nextK = newSelfKv(cacheLen + 1);
                 float[][][][][] nextV = newSelfKv(cacheLen + 1);

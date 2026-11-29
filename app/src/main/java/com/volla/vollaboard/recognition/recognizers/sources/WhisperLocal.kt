@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 class WhisperLocal(
@@ -96,6 +97,13 @@ class WhisperLocal(
      * carried and a 2.5s stride on the 5s model — and each chunk's text is
      * merged onto the held text with aggregate(), only emitting the combined
      * result once a real pause ends the utterance.
+     *
+     * A pause can also be a hesitation mid-sentence, and the model reads the
+     * two halves as two sentences — a full stop, a capital, and on a short
+     * half often an English word. So after a pause the piece is transcribed
+     * at once but held (see [HOLD_SAMPLES]): if speech resumes before the hold
+     * ends, the held text is dropped and the new speech carries on in the
+     * same buffer, to be transcribed together with it at the next pause.
      */
     private class WhisperRecognizer(
         private val engine: WhisperSplitEngine,
@@ -161,16 +169,28 @@ class WhisperLocal(
         // got louder is caught by the steady-noise check instead.
         private var utteranceNoise = INITIAL_NOISE_RMS
         private var utteranceContinueRms = MIN_CONTINUE_RMS
+        // Whether the current utterance has been split at a full window. Its
+        // earlier text then sits in pendingText, which a merge would lose, so
+        // such an utterance isn't held at its pause.
+        private var windowSplit = false
+        // The piece flushed at the last pause, while it's held: its audio is
+        // still in the buffer, so speech that resumes carries straight on.
+        // Capture thread only.
+        private var held: Piece? = null
+        // Samples heard since [held] was flushed, all of them outside speech.
+        private var holdRun = 0
         private var lastResult = ""
 
         // Text held across a mid-utterance buffer split, not yet committed.
         // Touched only inside executor jobs — never from the capture thread.
         private var pendingText = ""
 
-        // Cross-thread handoff for a finished, ready-to-commit utterance.
-        // Single writer (executor), single reader (capture thread via
-        // pollReady); a one-tick (~0.2s) delivery delay is harmless.
-        @Volatile
+        // Guards readyResult and every Piece's state and text: the executor
+        // finishes pieces while the capture thread holds, merges and polls.
+        private val readyLock = Any()
+
+        // Text ready to be typed, fetched by the capture thread via pollReady();
+        // a one-tick (~0.2s) delivery delay is harmless. Guarded by readyLock.
         private var readyResult: String? = null
 
         override fun acceptWaveForm(buffer: ShortArray?, nread: Int): Boolean {
@@ -200,11 +220,17 @@ class WhisperLocal(
 
                 if (isSpeech) {
                     if (!inSpeech) {
+                        // Resumed during the hold: the held text goes, its audio
+                        // stays, and this speech continues the same utterance.
+                        val merging = held != null
                         Log.d(TAG, "VAD: speech started (frameRms=${fmt(frameRms)}" +
                             " onsetRms=${fmt(onsetRms)} noiseRms=${fmt(noiseFloor)}" +
-                            " preRollSeconds=${preRollLen.toSeconds()})")
+                            " preRollSeconds=${preRollLen.toSeconds()})" +
+                            if (merging) " ${holdRun.toSeconds()}s into the hold, merging" +
+                                " with the held ${bufferPos.toSeconds()}s" else "")
+                        dropHeld()
                         drainPreRoll()
-                        speechStart = bufferPos
+                        if (!merging) speechStart = bufferPos
                         utteranceNoise = noiseFloor
                         utteranceContinueRms = continueRms
                     }
@@ -263,6 +289,10 @@ class WhisperLocal(
                     // starts next, since its first syllable is often too soft
                     // to trigger the VAD.
                     rememberPreRoll(buffer, nread)
+                    if (held != null) {
+                        holdRun += nread
+                        if (holdRun >= HOLD_SAMPLES) releaseHold("no speech followed")
+                    }
                 }
             }
             // Deliver whatever utterance finished transcribing in the
@@ -271,8 +301,7 @@ class WhisperLocal(
         }
 
         private fun pollReady(): Boolean {
-            val r = readyResult ?: return false
-            readyResult = null
+            val r = synchronized(readyLock) { readyResult.also { readyResult = null } } ?: return false
             lastResult = r
             return true
         }
@@ -328,42 +357,114 @@ class WhisperLocal(
         }
 
         /**
-         * A real pause ended the utterance: snapshot whatever's left and
-         * hand it to the background executor, which transcribes it, merges
-         * it onto any text held from earlier splits, and makes the combined
-         * result available via [readyResult]. Full VAD reset here on the
-         * capture thread — this is a genuine boundary — but the transcript
-         * itself isn't ready until the executor job runs.
+         * A pause ended the utterance: snapshot whatever's left and hand it to
+         * the background executor, which transcribes it, merges it onto any
+         * text held from earlier splits, and makes the combined result
+         * available via [readyResult]. After an ordinary pause the piece is
+         * held rather than typed — its audio kept in the buffer — until
+         * [HOLD_SAMPLES] pass without speech; otherwise this is a genuine
+         * boundary and the VAD resets here on the capture thread. Either way
+         * the transcript itself isn't ready until the executor job runs.
          */
         private fun flush(reason: String) {
             // Send the utterance plus a short tail of the pause that ended it;
             // the rest of the pause was buffered only in case speech resumed.
             val len = minOf(bufferPos, speechEnd + TRAILING_SILENCE_SAMPLES)
             val speech = speechSamples
-            Log.d(
-                TAG, "flush($reason): speechSeconds=${speech.toSeconds()}" +
-                    " spanSeconds=${(speechEnd - speechStart).toSeconds()}" +
-                    " bufferSeconds=${len.toSeconds()} silenceSeconds=${silenceRun.toSeconds()}"
-            )
-            resetState()
             // Judge "too short to be a word" on real speech, not on a buffer
             // that may be mostly trailing silence.
             val chunk = if (speech < MIN_SPEECH_SAMPLES) null else buffer.copyOf(len)
+            // A long pause or a noisy room is a real end; and a piece already
+            // MERGE_MAX_SAMPLES long is typed now, so text keeps appearing.
+            val hold = chunk != null && reason == "pause" && !windowSplit && len < MERGE_MAX_SAMPLES
+            Log.d(
+                TAG, "flush($reason): speechSeconds=${speech.toSeconds()}" +
+                    " spanSeconds=${(speechEnd - speechStart).toSeconds()}" +
+                    " bufferSeconds=${len.toSeconds()} silenceSeconds=${silenceRun.toSeconds()}" +
+                    if (hold) " — holding in case speech resumes" else ""
+            )
             if (chunk == null) Log.d(TAG, "flush($reason): discarded, too little speech")
 
+            val piece = Piece(hold)
+            if (hold) {
+                // Keep the utterance's audio and its speech counts; only what
+                // marks it as still going is cleared.
+                bufferPos = len
+                inSpeech = false
+                silenceRun = 0
+                noisyRun = 0
+                held = piece
+                holdRun = 0
+            } else {
+                resetState()
+            }
+            submit("flush($reason)", chunk, piece)
+        }
+
+        /**
+         * Transcribes [chunk] (none: nothing to add) on the executor and hands
+         * the text on as [piece] says: typed, held, or dropped because it was
+         * merged into the next piece meanwhile.
+         */
+        private fun submit(label: String, chunk: FloatArray?, piece: Piece) {
             val submittedAt = System.currentTimeMillis()
             executor.execute {
                 val startedAt = System.currentTimeMillis()
-                val text = if (chunk != null) engine.transcribeBuffer(chunk) else ""
-                val combined = aggregate(pendingText, text)
-                pendingText = ""
-                if (combined.isNotEmpty()) readyResult = combined
+                val text = if (chunk != null) engine.transcribeBuffer(chunk, piece.cancel) else ""
+                val state = synchronized(readyLock) {
+                    when (piece.state) {
+                        PieceState.READY -> publish(aggregate(pendingText, text))
+                        PieceState.HELD -> piece.text = aggregate(pendingText, text)
+                        PieceState.DROPPED -> {}
+                    }
+                    piece.state
+                }
+                // A dropped piece's audio is transcribed again with the next one,
+                // so the text from an earlier window split still belongs to that.
+                if (state != PieceState.DROPPED) pendingText = ""
+                val outcome = when (state) {
+                    PieceState.READY -> "ready"
+                    PieceState.HELD -> "held"
+                    PieceState.DROPPED -> "dropped, merged into the next piece"
+                }
                 Log.d(
-                    TAG, "flush($reason) job done: queueWait=${startedAt - submittedAt}ms" +
+                    TAG, "$label job done ($outcome): queueWait=${startedAt - submittedAt}ms" +
                         " work=${System.currentTimeMillis() - startedAt}ms" +
                         " sinceSubmit=${System.currentTimeMillis() - submittedAt}ms"
                 )
             }
+        }
+
+        /** Queues [text] to be typed after whatever is waiting already. Call with readyLock held. */
+        private fun publish(text: String) {
+            if (text.isEmpty()) return
+            readyResult = readyResult?.let { "$it $text" } ?: text
+        }
+
+        /** The hold is over: the held piece is typed as soon as its text is ready. */
+        private fun releaseHold(why: String) {
+            val piece = held ?: return
+            held = null
+            Log.d(TAG, "hold over ($why): typing the held piece")
+            synchronized(readyLock) {
+                piece.state = PieceState.READY
+                piece.text?.let { publish(it) }
+                piece.text = null
+            }
+            // The pre-roll is the pause still going on, and belongs to
+            // whatever speech comes next.
+            resetState(clearPreRoll = false)
+        }
+
+        /** Throws the held piece's text away, stopping its transcription if still running. */
+        private fun dropHeld() {
+            val piece = held ?: return
+            held = null
+            synchronized(readyLock) {
+                piece.state = PieceState.DROPPED
+                piece.text = null
+            }
+            piece.cancel.set(true)
         }
 
         /**
@@ -390,6 +491,7 @@ class WhisperLocal(
             speechStart = 0
             speechEnd = overlapSamples
             silenceRun = 0
+            windowSplit = true
             // A whole window without a pause: measure the room afresh, so noise
             // that rose too little for the steady-noise check still can't keep
             // the utterance going indefinitely.
@@ -454,7 +556,7 @@ class WhisperLocal(
         private fun normalizeWord(word: String): String =
             word.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() || it == '_' }
 
-        private fun resetState() {
+        private fun resetState(clearPreRoll: Boolean = true) {
             bufferPos = 0
             inSpeech = false
             silenceRun = 0
@@ -462,7 +564,8 @@ class WhisperLocal(
             speechStart = 0
             speechEnd = 0
             noisyRun = 0
-            preRollLen = 0
+            windowSplit = false
+            if (clearPreRoll) preRollLen = 0
         }
 
         /** Sample count as seconds, for logging. */
@@ -480,6 +583,9 @@ class WhisperLocal(
         override fun getPartialResult(): String = ""
 
         override fun getFinalResult(): String {
+            // Recognition ended, so nothing more can merge onto a held piece:
+            // it's typed as it is, ahead of whatever is still buffered.
+            releaseHold("recognition ended")
             // Flush any buffered speech when recognition ends. Capture has
             // already stopped at this point, so blocking here to drain the
             // executor is safe and bounded by awaitDrain()'s timeout.
@@ -491,26 +597,13 @@ class WhisperLocal(
             // length, and the model then invents a word for it.
             val chunk = if (speech < MIN_SPEECH_SAMPLES) null else buffer.copyOf(len)
 
-            executor.execute {
-                val text = if (chunk != null) engine.transcribeBuffer(chunk) else ""
-                var combined = aggregate(pendingText, text)
-                pendingText = ""
-                // Fold in a not-yet-polled result too, in case a prior
-                // flush()'s job finished after the last acceptWaveForm poll.
-                // That's a separate utterance with no shared audio, so plain
-                // concatenation — aggregate() would drop its boundary words.
-                val existingReady = readyResult
-                readyResult = null
-                if (existingReady != null) {
-                    combined = listOf(existingReady, combined).filter { it.isNotEmpty() }.joinToString(" ")
-                }
-                readyResult = combined.ifEmpty { null }
-            }
+            // publish() appends, so a result that a prior flush()'s job made
+            // ready after the last acceptWaveForm poll comes out first — a
+            // separate utterance with no shared audio, so plain concatenation.
+            submit("final", chunk, Piece(hold = false))
             awaitDrain()
 
-            val r = readyResult
-            readyResult = null
-            return r ?: ""
+            return synchronized(readyLock) { readyResult.also { readyResult = null } } ?: ""
         }
 
         /** Blocks until every job queued on [executor] so far has completed. */
@@ -524,13 +617,28 @@ class WhisperLocal(
             }
         }
 
+        private enum class PieceState { READY, HELD, DROPPED }
+
+        /**
+         * One flushed piece of speech on its way to the screen. Its job types
+         * the text at once if the piece is READY, parks it in [text] while
+         * HELD (releaseHold() types it later), and discards it once DROPPED.
+         * [state] and [text] are guarded by readyLock.
+         */
+        private class Piece(hold: Boolean) {
+            var state = if (hold) PieceState.HELD else PieceState.READY
+            var text: String? = null
+            val cancel = AtomicBoolean(false)
+        }
+
         override fun reset() {
+            dropHeld()
             resetState()
             lastResult = ""
-            readyResult = null
+            synchronized(readyLock) { readyResult = null }
             executor.execute {
                 pendingText = ""
-                readyResult = null
+                synchronized(readyLock) { readyResult = null }
             }
         }
 
@@ -551,6 +659,19 @@ class WhisperLocal(
             // ...but a long enough silence ends the utterance regardless of how
             // little speech there is, so a genuine one-word reply still commits.
             private const val LONG_PAUSE_SAMPLES = WhisperSplitEngine.SAMPLE_RATE * 2
+            // How long a piece ended by a pause is held, on top of PAUSE_SAMPLES,
+            // before it's typed; speech resuming within it is merged onto the
+            // piece instead. Cut at a hesitation, "...sagte René Descartes | in
+            // seinem Buch" came out as "...de Karte. In seinem Book." and
+            // "Wie viele Äpfel | sind..." as "Wie viel Apple? Sind..."; uncut,
+            // both came out right, the first even with 2s of pause inside. Costs
+            // no wait when nothing follows: transcribing a piece takes longer
+            // than the hold (measured 2.2-2.5s), so its text is ready no sooner.
+            private const val HOLD_SAMPLES = WhisperSplitEngine.SAMPLE_RATE * 3 / 2
+            // Only a piece shorter than this is held, so dictation with short
+            // pauses still shows text every ~10s, and a merged piece stays well
+            // inside the model's window.
+            private const val MERGE_MAX_SAMPLES = WhisperSplitEngine.SAMPLE_RATE * 10
             // How long steady sound between the continue and onset limits, with
             // no silent frame, must last before it counts as room noise and ends
             // the utterance. Quiet speech can sit between the limits for over 2s
