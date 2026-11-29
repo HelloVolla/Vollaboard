@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 class WhisperLocal(
@@ -67,13 +68,12 @@ class WhisperLocal(
     }
 
     // -------------------------------------------------------------------------
-
     /**
-     * Buffers 16 kHz PCM audio from MySpeechService using simple energy-based
-     * voice-activity detection (VAD): the utterance is accumulated from just
-     * before its onset (see [PRE_ROLL_SAMPLES]), quiet stretches inside it
-     * included, and transcribed when the speaker pauses, with only a short
-     * tail of that pause.
+     * Buffers 16 kHz PCM audio from MySpeechService using energy-based
+     * voice-activity detection (VAD) and transcribes it with Whisper. An
+     * utterance is accumulated from just before its onset (see
+     * [PRE_ROLL_SAMPLES]), quiet stretches inside it included, with only a
+     * short tail of the pause that ends it.
      *
      * MySpeechService reads the microphone and calls acceptWaveForm on a
      * single thread in a tight loop; if that call blocks for as long as
@@ -81,21 +81,19 @@ class WhisperLocal(
      * AudioRecord buffer — sized for only ~0.2s — silently drops everything
      * spoken during the stall. So transcription runs on a dedicated
      * background executor: acceptWaveForm only ever does cheap VAD
-     * bookkeeping and returns immediately, keeping the capture loop reading
-     * the microphone continuously.
+     * bookkeeping and returns immediately.
      *
-     * The model itself only ever sees a fixed window at a time (the mel
-     * extractor's input length, read from the loaded model — [maxSamples]).
-     * For utterances longer than that, each window is transcribed as soon as
-     * the buffer fills, but the result is held rather than committed
-     * immediately: MySpeechService types
-     * whatever acceptWaveForm's "true" return causes it to fetch, and that
-     * type is irreversible, so we can't fix up text after the fact the way a
-     * redrawable streaming display could. Instead, consecutive windows overlap
-     * by [OVERLAP_SECONDS] of raw audio — capped at half the window, so 2.5s
-     * carried and a 2.5s stride on the 5s model — and each chunk's text is
-     * merged onto the held text with aggregate(), only emitting the combined
-     * result once a real pause ends the utterance.
+     * Every run encodes the audio from the beginning, not just the newest
+     * part, so the model always hears the whole context. Tokens already typed
+     * are passed to the engine as a forced prefix, and only the text after
+     * them is generated.
+     *
+     * Typed text can't be revised, so while the user is still speaking only
+     * the words two consecutive runs agree on are committed (LocalAgreement);
+     * the rest is shown as composing text. At a pause everything is
+     * committed. The audio is kept as context until the window ([maxSamples])
+     * fills; then only the last [keepSamples] are kept, and a long pause
+     * clears everything.
      */
     private class WhisperRecognizer(
         private val engine: WhisperSplitEngine,
@@ -105,36 +103,37 @@ class WhisperLocal(
         override val sampleRate: Float = WhisperSplitEngine.SAMPLE_RATE.toFloat()
 
         // Runs every engine.transcribeBuffer() call, off the capture thread.
-        // Single-threaded so chunks are transcribed and merged in order.
         private val executor = Executors.newSingleThreadExecutor()
 
-        // The model's actual window size, read from the loaded .tflite file
-        // rather than assumed — a re-exported model with a longer window
-        // (e.g. 5s) is picked up automatically. Resolved lazily on first use
-        // (the mic capture loop that calls acceptWaveForm only ever starts
-        // after engine.initialize() has already completed).
+        // The model's window, read from the loaded mel extractor. Resolved
+        // lazily: capture only starts after engine.initialize() has completed.
         private val maxSamples: Int by lazy { engine.getMelInputSamples() }
 
-        // Speech is accumulated here (float [-1, 1]); capped at the model's window.
-        // Owned by the capture thread only.
+        // All audio since the last reset (float [-1, 1]). Capture thread only.
         private val buffer: FloatArray by lazy { FloatArray(maxSamples) }
 
-        // Audio carried from one window into the next on a split. Capped at
-        // half the window so a smaller model (e.g. 1s) still advances.
-        private val overlapSamples: Int by lazy {
-            minOf(OVERLAP_SECONDS * WhisperSplitEngine.SAMPLE_RATE, maxSamples / 2)
+        // Audio kept as context when the window fills: 10s on the 30s model,
+        // capped at a third of the window so a smaller model still frees room.
+        private val keepSamples: Int by lazy {
+            minOf(KEEP_SECONDS * WhisperSplitEngine.SAMPLE_RATE, maxSamples / 3)
         }
         private var bufferPos = 0
+        // End of the audio already committed at a pause. Noise after it that
+        // turns out too short to be speech is dropped back to here.
+        private var committedPos = 0
         private var inSpeech = false
-        private var silenceRun = 0          // consecutive silent samples while in speech
-        // Buffered samples loud enough to count as speech. Decides whether an
-        // utterance was a word at all or just a click (MIN_SPEECH_SAMPLES).
+        private var silenceRun = 0          // consecutive silent samples since the last speech
+        // Buffered samples of the current utterance loud enough to count as
+        // speech. Decides whether it was a word at all or just a click
+        // (MIN_SPEECH_SAMPLES).
         private var speechSamples = 0
+        // Speech appended since the last in-speech update run.
+        private var sinceUpdate = 0
         // Buffer position where the current utterance's speech begins, just
         // after its pre-roll. With speechEnd, how long it has lasted so far.
         private var speechStart = 0
         // Buffer position just past the last speech frame. Everything after it
-        // is pause, sent only up to TRAILING_SILENCE_SAMPLES (see flush()).
+        // is pause, kept only up to TRAILING_SILENCE_SAMPLES (see pause()).
         private var speechEnd = 0
         // Ring of the most recent audio heard outside an utterance, prepended
         // when speech starts. Capture thread only.
@@ -163,14 +162,28 @@ class WhisperLocal(
         private var utteranceContinueRms = MIN_CONTINUE_RMS
         private var lastResult = ""
 
-        // Text held across a mid-utterance buffer split, not yet committed.
-        // Touched only inside executor jobs — never from the capture thread.
-        private var pendingText = ""
+        // Set while an update run is queued or running, so updates don't pile
+        // up behind each other when a run is slower than UPDATE_SAMPLES.
+        private val updateBusy = AtomicBoolean(false)
 
-        // Cross-thread handoff for a finished, ready-to-commit utterance.
-        // Single writer (executor), single reader (capture thread via
-        // pollReady); a one-tick (~0.2s) delivery delay is harmless.
+        // Cancel flag of the newest update run. A commit submitted after it
+        // covers the same audio and more, so it sets this flag: the update is
+        // skipped if it hasn't started, or its decoding stops if it has.
+        // Capture thread only (the job keeps its own reference).
+        private var updateCancel = AtomicBoolean(false)
+
+        // Executor-only: tokens already typed for the audio in the buffer, and
+        // the tentative tokens of the previous update run.
+        private var committedTokens = IntArray(0)
+        private var tentative = IntArray(0)
+
+        // Text of [tentative], shown as composing (replaceable) text until
+        // it is committed. Written by the executor, read by the capture thread.
         @Volatile
+        private var partialText = ""
+
+        // Committed text waiting to be fetched by the capture thread.
+        private val readyLock = Any()
         private var readyResult: String? = null
 
         override fun acceptWaveForm(buffer: ShortArray?, nread: Int): Boolean {
@@ -202,7 +215,8 @@ class WhisperLocal(
                     if (!inSpeech) {
                         Log.d(TAG, "VAD: speech started (frameRms=${fmt(frameRms)}" +
                             " onsetRms=${fmt(onsetRms)} noiseRms=${fmt(noiseFloor)}" +
-                            " preRollSeconds=${preRollLen.toSeconds()})")
+                            " preRollSeconds=${preRollLen.toSeconds()}" +
+                            " contextSeconds=${committedPos.toSeconds()})")
                         drainPreRoll()
                         speechStart = bufferPos
                         utteranceNoise = noiseFloor
@@ -211,15 +225,27 @@ class WhisperLocal(
                     inSpeech = true
                     silenceRun = 0
                     noisyRun = if (frameRms >= onsetRms) 0 else noisyRun + nread
-                    // Window full and speech still going: hand this window off
-                    // before appending, so the frame isn't cut in half. Only
-                    // speech triggers a split; a pause simply stops being
-                    // buffered once the window is full.
-                    if (bufferPos + nread > maxSamples) splitFlush()
+                    // Window full: commit everything and keep only the last
+                    // keepSamples as context, before appending, so the frame
+                    // isn't cut in half.
+                    if (bufferPos + nread > maxSamples) trim()
                     val before = bufferPos
                     appendFrame(buffer, nread)
                     speechSamples += bufferPos - before
+                    sinceUpdate += bufferPos - before
                     speechEnd = bufferPos
+
+                    // With committed context, a run with little new speech
+                    // just ends right after the forced prefix, so it waits
+                    // for more speech before the first update.
+                    val minSpeech = if (committedPos > 0) UPDATE_AFTER_COMMIT_SAMPLES else MIN_UTTERANCE_SAMPLES
+                    if (sinceUpdate >= UPDATE_SAMPLES && speechSamples >= minSpeech
+                        && updateBusy.compareAndSet(false, true)
+                    ) {
+                        sinceUpdate = 0
+                        submit(Mode.UPDATE)
+                    }
+
                     // Steady sound between the two limits with no silence at all
                     // for STEADY_NOISE_SAMPLES, while the background has risen
                     // well above where it was when the utterance began: the room
@@ -227,7 +253,7 @@ class WhisperLocal(
                     if (noisyRun >= STEADY_NOISE_SAMPLES &&
                         noiseFloor >= utteranceNoise * NOISE_RISE_FACTOR
                     ) {
-                        flush("steady-noise")
+                        pause("steady-noise")
                     }
                 } else if (inSpeech) {
                     // Keep the whole utterance, quiet stretches included: soft
@@ -235,7 +261,7 @@ class WhisperLocal(
                     // cutting them out handed the model a sentence with holes in
                     // it (measured: a 0.8s cap on such stretches turned "einen
                     // Tisch" into "-isch"). No stretch inside an utterance
-                    // outlasts the pause that ends it, and flush() trims what
+                    // outlasts the pause that ends it, and pause() trims what
                     // follows the last speech; a full window just stops taking in
                     // silence.
                     appendFrame(buffer, nread)
@@ -243,36 +269,47 @@ class WhisperLocal(
                     noisyRun = 0
 
                     // A pause only ends the utterance once it has lasted long
-                    // enough, first speech to last, quiet stretches included.
-                    // Natural mid-sentence gaps are frequently longer than
-                    // PAUSE_SAMPLES, and committing there chops a sentence into
-                    // sub-second fragments that the model cannot transcribe (it
-                    // hallucinates on them). Counting only the loud frames made
-                    // quiet speakers wait for LONG_PAUSE_SAMPLES every time: a
-                    // 1.8s sentence with 1.0s loud enough took 4.3s to appear.
-                    // A much longer silence ends the utterance regardless, so a
-                    // genuinely short one-word utterance still gets committed.
+                    // enough, first speech to last, quiet stretches included;
+                    // below that the model has too little to go on. A much
+                    // longer silence ends it regardless, so a genuinely short
+                    // one-word utterance still gets committed.
                     val enoughSpeech = speechEnd - speechStart >= MIN_UTTERANCE_SAMPLES
                     if (enoughSpeech && silenceRun >= PAUSE_SAMPLES) {
-                        flush("pause")
+                        pause("pause")
                     } else if (silenceRun >= LONG_PAUSE_SAMPLES) {
-                        flush("long-pause")
+                        pause("long-pause")
                     }
                 } else {
                     // Not in an utterance: remember the audio in case speech
                     // starts next, since its first syllable is often too soft
                     // to trigger the VAD.
                     rememberPreRoll(buffer, nread)
+                    if (bufferPos > 0) {
+                        // Silence after a pause, with audio still kept as
+                        // context. A long pause means a new topic: drop all
+                        // buffers so the next speech starts fresh.
+                        silenceRun += nread
+                        if (silenceRun >= LONG_PAUSE_SAMPLES) {
+                            Log.d(TAG, "long pause — resetting all buffers")
+                            resetState()
+                            executor.execute {
+                                committedTokens = IntArray(0)
+                                tentative = IntArray(0)
+                                partialText = ""
+                            }
+                        }
+                    }
                 }
             }
-            // Deliver whatever utterance finished transcribing in the
-            // background since the last call, if any.
+            // Deliver whatever text was committed in the background since the
+            // last call, if any.
             return pollReady()
         }
 
         private fun pollReady(): Boolean {
-            val r = readyResult ?: return false
-            readyResult = null
+            val r = synchronized(readyLock) {
+                readyResult.also { readyResult = null }
+            } ?: return false
             lastResult = r
             return true
         }
@@ -327,142 +364,153 @@ class WhisperLocal(
             preRollLen = 0
         }
 
-        /**
-         * A real pause ended the utterance: snapshot whatever's left and
-         * hand it to the background executor, which transcribes it, merges
-         * it onto any text held from earlier splits, and makes the combined
-         * result available via [readyResult]. Full VAD reset here on the
-         * capture thread — this is a genuine boundary — but the transcript
-         * itself isn't ready until the executor job runs.
-         */
-        private fun flush(reason: String) {
-            // Send the utterance plus a short tail of the pause that ended it;
+        /** A pause ended the utterance: commit all of it, keep the audio as context. */
+        private fun pause(reason: String) {
+            // Keep the utterance plus a short tail of the pause that ended it;
             // the rest of the pause was buffered only in case speech resumed.
-            val len = minOf(bufferPos, speechEnd + TRAILING_SILENCE_SAMPLES)
-            val speech = speechSamples
+            bufferPos = minOf(bufferPos, speechEnd + TRAILING_SILENCE_SAMPLES)
             Log.d(
-                TAG, "flush($reason): speechSeconds=${speech.toSeconds()}" +
+                TAG, "pause($reason): speechSeconds=${speechSamples.toSeconds()}" +
                     " spanSeconds=${(speechEnd - speechStart).toSeconds()}" +
-                    " bufferSeconds=${len.toSeconds()} silenceSeconds=${silenceRun.toSeconds()}"
+                    " bufferSeconds=${bufferPos.toSeconds()}" +
+                    " contextSeconds=${committedPos.toSeconds()}" +
+                    " silenceSeconds=${silenceRun.toSeconds()}"
             )
-            resetState()
             // Judge "too short to be a word" on real speech, not on a buffer
-            // that may be mostly trailing silence.
-            val chunk = if (speech < MIN_SPEECH_SAMPLES) null else buffer.copyOf(len)
-            if (chunk == null) Log.d(TAG, "flush($reason): discarded, too little speech")
-
-            val submittedAt = System.currentTimeMillis()
-            executor.execute {
-                val startedAt = System.currentTimeMillis()
-                val text = if (chunk != null) engine.transcribeBuffer(chunk) else ""
-                val combined = aggregate(pendingText, text)
-                pendingText = ""
-                if (combined.isNotEmpty()) readyResult = combined
-                Log.d(
-                    TAG, "flush($reason) job done: queueWait=${startedAt - submittedAt}ms" +
-                        " work=${System.currentTimeMillis() - startedAt}ms" +
-                        " sinceSubmit=${System.currentTimeMillis() - submittedAt}ms"
-                )
+            // that may be mostly context and trailing silence.
+            if (speechSamples < MIN_SPEECH_SAMPLES) {
+                Log.d(TAG, "pause($reason): discarded, too little speech")
+                bufferPos = committedPos
+            } else {
+                submit(Mode.COMMIT)
+                committedPos = bufferPos
             }
+            inSpeech = false
+            // silenceRun keeps counting, so a long pause is measured from the
+            // end of speech, not from this commit.
+            speechSamples = 0
+            sinceUpdate = 0
+            noisyRun = 0
         }
 
-        /**
-         * The model's window filled but speech is still ongoing (no pause
-         * yet): hand this window to the background executor and hold its
-         * text rather than committing it, since MySpeechService types a
-         * committed result immediately and it can't be revised afterwards.
-         * Carry the trailing overlap of raw audio into the next window so the
-         * words at this split sit well inside the next window too, and
-         * aggregate the two chunks' text once the next one arrives.
-         */
-        private fun splitFlush() {
+        /** Window full: commit everything, keep only the last keepSamples as context. */
+        private fun trim() {
             Log.d(
-                TAG, "splitFlush: window full (${maxSamples.toSeconds()}s) with no pause —" +
-                    " holding text to aggregate with the next window"
+                TAG, "window full (${maxSamples.toSeconds()}s) — committing," +
+                    " keeping the last ${keepSamples.toSeconds()}s"
             )
-            val chunk = buffer.copyOf(bufferPos)
-            val tail = chunk.copyOfRange(chunk.size - overlapSamples, chunk.size)
-            tail.copyInto(buffer)
-            bufferPos = overlapSamples
-            // The carried-over overlap is prior speech, so it counts toward the
-            // next window's speech total.
-            speechSamples = overlapSamples
+            submit(Mode.TRIM)
+            val dropped = bufferPos - keepSamples
+            buffer.copyInto(buffer, 0, dropped, bufferPos)
+            bufferPos = keepSamples
+            committedPos = keepSamples
+            speechSamples = 0
+            sinceUpdate = 0
+            // The kept audio is prior speech, the context the utterance
+            // continues from.
             speechStart = 0
-            speechEnd = overlapSamples
-            silenceRun = 0
+            speechEnd = maxOf(0, speechEnd - dropped)
             // A whole window without a pause: measure the room afresh, so noise
             // that rose too little for the steady-noise check still can't keep
             // the utterance going indefinitely.
             utteranceNoise = noiseFloor
             utteranceContinueRms = continueLimit()
             // inSpeech stays true — we're mid-utterance, not at a real pause.
+        }
 
+        private enum class Mode {
+            UPDATE,  // still speaking: commit only the agreed words
+            COMMIT,  // pause: commit everything, keep the audio as context
+            TRIM,    // window full: commit everything, keep the last keepSamples as context
+            RESET    // end: commit everything, then drop the context
+        }
+
+        /** Snapshots the buffer and transcribes it from the start on the executor. */
+        private fun submit(mode: Mode) {
+            val chunk = buffer.copyOf(bufferPos)
+            val cancel = if (mode == Mode.UPDATE) {
+                AtomicBoolean(false).also { updateCancel = it }
+            } else {
+                updateCancel.set(true)
+                null
+            }
             val submittedAt = System.currentTimeMillis()
             executor.execute {
                 val startedAt = System.currentTimeMillis()
-                val text = engine.transcribeBuffer(chunk)
-                pendingText = aggregate(pendingText, text)
+                try {
+                    if (cancel?.get() == true) {
+                        Log.d(TAG, "UPDATE skipped: a commit came after it")
+                        return@execute
+                    }
+                    // Show every token as the decoder produces it. All of it
+                    // is after committedTokens, so all of it is still tentative.
+                    val result = engine.transcribeBuffer(chunk, committedTokens, cancel) { generated ->
+                        partialText = engine.tokensToText(generated)
+                    }
+                    // Stopped mid-run: its tokens are incomplete, and the
+                    // commit queued behind it commits everything anyway.
+                    if (cancel?.get() == true) {
+                        Log.d(TAG, "UPDATE stopped: a commit came after it")
+                        return@execute
+                    }
+                    val hyp = result.tokens
+                    val n = if (mode == Mode.UPDATE) agreedLength(tentative, hyp) else hyp.size
+                    if (n > 0) {
+                        val newTokens = hyp.copyOf(n)
+                        committedTokens += newTokens
+                        emit(engine.tokensToText(newTokens))
+                    }
+                    tentative = if (mode == Mode.UPDATE) hyp.copyOfRange(n, hyp.size) else IntArray(0)
+                    partialText = engine.tokensToText(tentative)
+                    if (mode == Mode.RESET) committedTokens = IntArray(0)
+                    if (mode == Mode.TRIM) {
+                        // There are no timestamps to tell which committed
+                        // tokens belong to the kept audio, so transcribe it
+                        // alone and use that as the new prefix. Not typed —
+                        // its text was already committed above.
+                        val kept = chunk.copyOfRange(chunk.size - keepSamples, chunk.size)
+                        committedTokens = engine.transcribeBuffer(kept, IntArray(0)).tokens
+                    }
+                } finally {
+                    if (mode == Mode.UPDATE) updateBusy.set(false)
+                }
                 Log.d(
-                    TAG, "splitFlush job done: queueWait=${startedAt - submittedAt}ms" +
+                    TAG, "$mode job done: queueWait=${startedAt - submittedAt}ms" +
                         " work=${System.currentTimeMillis() - startedAt}ms" +
-                        " sinceSubmit=${System.currentTimeMillis() - submittedAt}ms"
+                        " committedTokens=${committedTokens.size} tentative=${tentative.size}"
                 )
             }
         }
 
         /**
-         * Merges the text of two consecutive, overlapping windows
-         *
-         * The last word of [prev] and the first word of [next] sit right on
-         * a window boundary and may be truncated mid-word, so both are left
-         * out of the shared-word search and dropped from the result; with a
-         * [OVERLAP_SECONDS] overlap, each of them lies well inside the other
-         * window and is transcribed whole there. The longest run of words
-         * shared between the rest of [prev]'s tail and [next]'s head
-         * (compared ignoring case/punctuation) is kept only once.
+         * Length of the shared token prefix of [prev] and [next], cut back to
+         * a word boundary so a word is never typed in two halves.
          */
-        private fun aggregate(prev: String, next: String): String {
-            val words = splitWords(prev)
-            val newWords = splitWords(next)
-            if (words.isEmpty() || newWords.isEmpty()) return (words + newWords).joinToString(" ")
-
-            val tail = words.dropLast(1).map { normalizeWord(it) }
-            val head = newWords.drop(1).map { normalizeWord(it) }
-
-            var numShared = 0
-            for (k in minOf(tail.size, head.size) downTo 1) {
-                if (tail.takeLast(k) == head.take(k)) {
-                    numShared = k
-                    break
-                }
-            }
-
-            // No shared run found — the windows didn't transcribe their common
-            // audio the same way. Dropping the boundary words is only safe when
-            // a match proves each of them was captured whole in the other
-            // window; without that proof, dropping them deletes real content
-            // silently. Keep everything and concatenate instead: a duplicated
-            // word at the seam is visible and recoverable, a missing one isn't.
-            if (numShared == 0) return (words + newWords).joinToString(" ")
-
-            return (words.dropLast(1) + newWords.drop(numShared + 1)).joinToString(" ")
+        private fun agreedLength(prev: IntArray, next: IntArray): Int {
+            var n = 0
+            while (n < prev.size && n < next.size && prev[n] == next[n]) n++
+            while (n > 0 && (n >= next.size || !engine.isWordStart(next[n]))) n--
+            return n
         }
 
-        private fun splitWords(text: String): List<String> =
-            text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-
-        private fun normalizeWord(word: String): String =
-            word.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() || it == '_' }
+        /** Appends committed text to [readyResult] for the capture thread. */
+        private fun emit(text: String) {
+            if (text.isEmpty()) return
+            synchronized(readyLock) {
+                readyResult = readyResult?.let { "$it $text" } ?: text
+            }
+        }
 
         private fun resetState() {
             bufferPos = 0
+            committedPos = 0
             inSpeech = false
             silenceRun = 0
             speechSamples = 0
+            sinceUpdate = 0
             speechStart = 0
             speechEnd = 0
             noisyRun = 0
-            preRollLen = 0
         }
 
         /** Sample count as seconds, for logging. */
@@ -477,40 +525,31 @@ class WhisperLocal(
             return r
         }
 
-        override fun getPartialResult(): String = ""
+        // Held back while a commit is waiting: the commit replaces the
+        // composing text, so showing the newer partial first would flicker.
+        override fun getPartialResult(): String =
+            if (synchronized(readyLock) { readyResult } != null) "" else partialText
 
         override fun getFinalResult(): String {
-            // Flush any buffered speech when recognition ends. Capture has
+            // Commit any buffered speech when recognition ends. Capture has
             // already stopped at this point, so blocking here to drain the
-            // executor is safe and bounded by awaitDrain()'s timeout.
-            val len = minOf(bufferPos, speechEnd + TRAILING_SILENCE_SAMPLES)
-            val speech = speechSamples
-            resetState()
-            // Judged on real speech, as in flush(): with the pre-roll and the
-            // tail, a lone click is long enough to pass a check on the buffer's
-            // length, and the model then invents a word for it.
-            val chunk = if (speech < MIN_SPEECH_SAMPLES) null else buffer.copyOf(len)
-
-            executor.execute {
-                val text = if (chunk != null) engine.transcribeBuffer(chunk) else ""
-                var combined = aggregate(pendingText, text)
-                pendingText = ""
-                // Fold in a not-yet-polled result too, in case a prior
-                // flush()'s job finished after the last acceptWaveForm poll.
-                // That's a separate utterance with no shared audio, so plain
-                // concatenation — aggregate() would drop its boundary words.
-                val existingReady = readyResult
-                readyResult = null
-                if (existingReady != null) {
-                    combined = listOf(existingReady, combined).filter { it.isNotEmpty() }.joinToString(" ")
-                }
-                readyResult = combined.ifEmpty { null }
+            // executor is safe and bounded by awaitDrain()'s timeout. Judged on
+            // real speech, as in pause(): with the pre-roll and the tail, a
+            // lone click is long enough to pass a check on the buffer's length,
+            // and the model then invents a word for it.
+            if (inSpeech && speechSamples >= MIN_SPEECH_SAMPLES) {
+                bufferPos = minOf(bufferPos, speechEnd + TRAILING_SILENCE_SAMPLES)
+                submit(Mode.RESET)
+            } else {
+                executor.execute { committedTokens = IntArray(0); tentative = IntArray(0); partialText = "" }
             }
+            resetState()
+            preRollLen = 0
             awaitDrain()
 
-            val r = readyResult
-            readyResult = null
-            return r ?: ""
+            return synchronized(readyLock) {
+                readyResult.also { readyResult = null }
+            } ?: ""
         }
 
         /** Blocks until every job queued on [executor] so far has completed. */
@@ -526,11 +565,14 @@ class WhisperLocal(
 
         override fun reset() {
             resetState()
+            preRollLen = 0
             lastResult = ""
-            readyResult = null
+            synchronized(readyLock) { readyResult = null }
             executor.execute {
-                pendingText = ""
-                readyResult = null
+                committedTokens = IntArray(0)
+                tentative = IntArray(0)
+                partialText = ""
+                synchronized(readyLock) { readyResult = null }
             }
         }
 
@@ -562,7 +604,7 @@ class WhisperLocal(
             // too (measured 1.5x), a fan or a noisy street far more.
             private const val NOISE_RISE_FACTOR = 2f
             // How much of the pause after the last speech is sent with an
-            // utterance (flush() trims the rest of a long pause). A word that
+            // utterance (pause() trims the rest of a long pause). A word that
             // trails off can fall below the continue limit and count as the
             // start of the pause: at 0.3s the end of "...einen Tisch
             // reservieren" was cut off, at 0.6s the final "trinken" of a long
@@ -593,18 +635,12 @@ class WhisperLocal(
             private const val NOISE_WINDOW_FRAMES = 15
             private const val NOISE_FALL_RATE = 0.3f
             private const val NOISE_RISE_RATE = 0.05f
-            // Trailing audio carried across a mid-utterance window split, so
-            // the boundary words aggregate() drops from one window are
-            // transcribed whole in the other. Requested value is clamped to
-            // half the window (see overlapSamples), so on the 5 s model this
-            // is 2.5 s carried → 2.5 s stride.
-            //
-            // This was briefly lowered to 2 s when an extra chunk cost ~4.8 s
-            // and chunks were backing up 2-3 s behind each other. The KV-cache
-            // decoder cut a chunk to ~1.9 s and removed the backlog entirely,
-            // so the extra chunk a longer overlap costs is now affordable and
-            // is worth spending on more reliable boundary merging.
-            private const val OVERLAP_SECONDS = 3
+            // New speech between in-speech update runs. A run takes ~1.5-2 s,
+            // and updateBusy skips any that would queue behind a running one.
+            private const val UPDATE_SAMPLES = WhisperSplitEngine.SAMPLE_RATE
+            private const val UPDATE_AFTER_COMMIT_SAMPLES = WhisperSplitEngine.SAMPLE_RATE * 1
+            // Context kept when the window fills (the rest is freed).
+            private const val KEEP_SECONDS = 10
             // Safety bound for getFinalResult()'s drain wait. A larger model
             // window means more mel frames/encoder tokens per inference call,
             // so this is generous rather than tuned tightly to the 1s model's
