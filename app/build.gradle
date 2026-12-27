@@ -220,3 +220,11 @@ dependencies {
 //    implementation 'androidx.compose.runtime:runtime-rxjava2'
 
 }
+
+// Builds the tinyasr JNI library (rust/) before every build. Needs Rust and the NDK;
+// skip with -PskipRust (then app/src/main/jniLibs must already hold the .so).
+tasks.register('cargoBuild', Exec) {
+    commandLine "${rootDir}/rust/build.sh", "arm64-v8a"
+    onlyIf { !project.hasProperty('skipRust') }
+}
+preBuild.dependsOn cargoBuild
