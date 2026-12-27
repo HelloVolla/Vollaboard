@@ -62,6 +62,7 @@ object ZipTools {
 
         var foundAmFinalMDL = false
         var foundWhisperModel = false
+        var foundTinyAsrModel = false
         var i = 0
         while (e.hasMoreElements()) {
             progressObserver.onChanged(i / size)
@@ -88,11 +89,16 @@ object ZipTools {
                 foundWhisperModel = true
             }
 
+            // tinyasr model signature
+            if (!foundTinyAsrModel && entry.name.endsWith(".tzf")) {
+                foundTinyAsrModel = true
+            }
+
             unzipEntry(zipfile, entry, tempUnzipLocation.absolutePath)
             i++
         }
 
-        if (!foundAmFinalMDL && !foundWhisperModel) {
+        if (!foundAmFinalMDL && !foundWhisperModel && !foundTinyAsrModel) {
             Log.e(TAG, "Not a recognised model zip: ${archive.absolutePath}")
             errorObserver?.onChanged("Zip is not a Vosk model!")
             deleteRecursive(tempUnzipLocation)
@@ -168,7 +174,10 @@ object ZipTools {
      * compiled into [ModelLink].
      */
     fun isUpdateAvailable(model: InstalledModelReference): Boolean {
-        val publishedAt = ModelLink.forInstalledModel(model)?.publishedAt ?: return false
+        val link = ModelLink.forInstalledModel(model) ?: return false
+        // The language's download is now another kind of model (German: Whisper -> tinyasr).
+        if (link.modelType != model.type) return true
+        val publishedAt = link.publishedAt ?: return false
         val installedVersion = installedVersion(File(model.path)) ?: return false
         return installedVersion < publishedAt
     }

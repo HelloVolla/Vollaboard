@@ -42,7 +42,7 @@ class TinyAsrLocal(
     override val closed: Boolean get() = handle == 0L
     override val addSpaces: Boolean get() = true
     override val errorMessage: Int get() = 0
-    override val name: String get() = displayName(locale)
+    override val name: String get() = locale.displayName
 
     override fun initialize(executor: Executor, onLoaded: Observer<RecognizerSource?>) {
         stateMLD.postValue(RecognizerState.LOADING)
@@ -145,8 +145,5 @@ class TinyAsrLocal(
         const val VAD_FILE = "silero_vad.onnx"
         private const val THREADS = 4
         private const val FINISH_TIMEOUT_SECONDS = 10L
-
-        /** "Deutsch (tinyasr)": tells it apart from a Whisper or Vosk model of the same language. */
-        fun displayName(locale: Locale): String = "${Locale(locale.language).displayName} (tinyasr)"
     }
 }

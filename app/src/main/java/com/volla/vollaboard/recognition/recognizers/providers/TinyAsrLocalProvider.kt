@@ -23,7 +23,7 @@ class TinyAsrLocalProvider(private val context: Context) : RecognizerSourceProvi
             .map { folder ->
                 InstalledModelReference(
                     folder.absolutePath,
-                    TinyAsrLocal.displayName(Locale.forLanguageTag(folder.name)),
+                    Locale.forLanguageTag(folder.name).displayName,
                     ModelType.TINYASR
                 )
             }
