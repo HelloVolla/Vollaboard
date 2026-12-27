@@ -78,7 +78,7 @@ jobs:
           "$HOME/.cargo/bin/rustup" target add aarch64-linux-android
           SDKMANAGER=$(find "$ANDROID_HOME" -name sdkmanager -path "*bin*" | head -1)
           # "|| true": `yes` is stopped when sdkmanager ends, which pipefail would count as a failure.
-          (yes || true) | "$SDKMANAGER" "ndk;30.0.15729638" > /dev/null
+          (yes || true) | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "ndk;27.2.12479018" > /dev/null
 
       - name: Build with Gradle
         run: |

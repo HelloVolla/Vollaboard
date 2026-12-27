@@ -8,7 +8,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
 MIN_SDK=23
-NDK_VERSION=30.0.15729638
+# The NDK CI installs (r27c, LTS). Elsewhere the newest installed NDK is used if this one is missing.
+NDK_VERSION=27.2.12479018
 
 # Android SDK: local.properties on a developer machine, ANDROID_HOME on CI.
 SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -16,6 +17,11 @@ if [ -f "$ROOT/local.properties" ]; then
     SDK_DIR=$(grep '^sdk.dir=' "$ROOT/local.properties" | cut -d= -f2 || true)
 fi
 NDK="${ANDROID_NDK_HOME:-$SDK_DIR/ndk/$NDK_VERSION}"
+if [ ! -d "$NDK" ]; then
+    NDK=$(ls -d "$SDK_DIR"/ndk/*/ 2>/dev/null | sort -V | tail -1)
+    NDK="${NDK%/}"
+fi
+echo "Using NDK: $NDK"
 CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
 CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
 
