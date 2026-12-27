@@ -73,10 +73,12 @@ jobs:
       # rust/build.sh builds the tinyasr library (Rust) and links it with the NDK.
       - name: Install Rust and the NDK
         run: |
+          command -v curl || (apt-get update && apt-get install -y curl)
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
           "$HOME/.cargo/bin/rustup" target add aarch64-linux-android
           SDKMANAGER=$(find "$ANDROID_HOME" -name sdkmanager -path "*bin*" | head -1)
-          yes | "$SDKMANAGER" "ndk;30.0.15729638" > /dev/null
+          # "|| true": `yes` is stopped when sdkmanager ends, which pipefail would count as a failure.
+          (yes || true) | "$SDKMANAGER" "ndk;30.0.15729638" > /dev/null
 
       - name: Build with Gradle
         run: |
