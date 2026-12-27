@@ -60,7 +60,16 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      # PRs from forks get no secrets: then there is no key, and a debug APK is built instead.
+      - name: Check for the signing key
+        id: key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_FILE_CONTENTS }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
+
       - name: Create keystore file and properties from secrets
+        if: steps.key.outputs.present == 'true'
         run: |
           echo "${{ secrets.ANDROID_KEYSTORE_FILE_CONTENTS }}" | base64 --decode > keystore.jks
           cat > keystore.properties <<EOF
@@ -81,6 +90,7 @@ jobs:
           (yes || true) | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "ndk;27.2.12479018" > /dev/null
 
       - name: Build with Gradle
+        if: steps.key.outputs.present == 'true'
         run: |
           ./gradlew assembleRelease
           mkdir -p releases
@@ -88,7 +98,18 @@ jobs:
              releases/com.volla.vollaboard-signed.apk
           ls -l releases
 
+      - name: Build debug APK (no signing key)
+        if: steps.key.outputs.present != 'true'
+        run: ./gradlew assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        if: steps.key.outputs.present != 'true'
+        with:
+          name: com.volla.vollaboard-debug.apk
+          path: app/build/outputs/apk/debug/Vollaboard_Universal.apk
+
       - name: Verify the APK is release-signed
+        if: steps.key.outputs.present == 'true'
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           "$APKSIGNER" verify --print-certs releases/com.volla.vollaboard-signed.apk | tee certs.txt
@@ -98,6 +119,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
+        if: steps.key.outputs.present == 'true'
         with:
           name: com.volla.vollaboard-signed.apk
           path: releases/com.volla.vollaboard-signed.apk
