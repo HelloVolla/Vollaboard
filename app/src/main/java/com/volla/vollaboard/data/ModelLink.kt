@@ -35,13 +35,12 @@ enum class ModelLink(
         Locale.FRENCH
     ),
     GERMAN(
-        "https://volla.tech/filedump/small-germany.zip",
+        "https://volla.tech/filedump/german-tinyasr.zip",
         Locale.GERMAN,
-        ModelType.WHISPER,
-        // Tue, 10 Nov 2026 13:07:35 GMT (the 30 s mel extractor). Update after
-        // every upload to the new Last-Modified (curl -sI <link>), converted:
-        // date -d "<value>" +%s000
-        publishedAt = 1794316055000L
+        ModelType.TINYASR,
+        // Set after every upload to the new Last-Modified (curl -sI <link>),
+        // converted: date -d "<value>" +%s000. Null until the first upload.
+        publishedAt = null
     ),
     SPANISH(
         "https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip",
@@ -108,12 +107,13 @@ enum class ModelLink(
         get() = link.substring(link.lastIndexOf('/') + 1, link.lastIndexOf('.'))
 
     companion object {
-        /** The download an installed model came from, matched on type and language. */
+        /**
+         * The download for an installed model's language. Matched on language only, so a
+         * model of an older kind (e.g. Whisper German) is offered the current download.
+         */
         fun forInstalledModel(model: InstalledModelReference): ModelLink? {
             val locale = Locale.forLanguageTag(File(model.path).name)
-            return values().find {
-                it.modelType == model.type && it.locale.language == locale.language
-            }
+            return values().find { it.locale.language == locale.language }
         }
     }
 }

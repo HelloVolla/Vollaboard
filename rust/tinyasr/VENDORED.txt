@@ -1,0 +1,2 @@
+Vendored from https://github.com/dkaraush/tinyasr at commit 27a9038d667b49350b529dfcadb45c210f98be75
+(GPL-3.0-or-later, see LICENSE). Source only: the models are downloaded separately.
